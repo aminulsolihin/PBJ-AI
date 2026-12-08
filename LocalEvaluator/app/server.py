@@ -326,6 +326,11 @@ def run_evaluation(p):
             chunks = engine.make_chunks(docs)
             extras = excel_io.with_retry(lambda: excel_io.row_extras(ws, t))
             mine, pending, details, state = [], [], [], {}
+            failures = 0
+            free, total = engine.free_memory_mb()
+            if total and total < 15000:
+                JOB.say(f"  This computer has {total:,} MB of memory. The model needs about 7,000 MB on its own, "
+                        f"so it may stop part-way; close every other program (browsers especially) while evaluating.")
             for it in items:
                 if JOB.cancel:
                     raise engine.Cancelled()
@@ -334,9 +339,29 @@ def run_evaluation(p):
                                "position": JOB.done + 1}
                 item = dict(it, extra=extras.get(it["row"], []))
                 # Every claim must be supported by the documents, so only the checked pipeline (deep.py) is used.
-                res = deep.evaluate_item(item, name, t["title"] or prof["title"], docs, chunks, settings, DATA,
-                                         lambda: JOB.cancel, lambda m: JOB.say("  " + m),
-                                         partner_hints=t.get("headerTexts", []), state=state)
+                try:
+                    res = deep.evaluate_item(item, name, t["title"] or prof["title"], docs, chunks, settings, DATA,
+                                             lambda: JOB.cancel, lambda m: JOB.say("  " + m),
+                                             partner_hints=t.get("headerTexts", []), state=state)
+                    failures = 0
+                except engine.Cancelled:
+                    raise
+                except Exception as exc:
+                    # One requirement failing must not end the whole evaluation: nothing is written to
+                    # its row, it is listed as not evaluated, and the run goes on with the next one.
+                    failures += 1
+                    JOB.say(f"    NOT EVALUATED: {str(exc)[:300]}")
+                    entry = {"bidder": name, "row": it["row"], "no": it["no"], "label": "Not evaluated",
+                             "shown": "Not evaluated", "finding": "error",
+                             "question": "Not evaluated: " + str(exc)[:200] + " Evaluate this row again.",
+                             "seconds": 0}
+                    mine.append(entry)
+                    JOB.results.append(entry)
+                    JOB.done += 1
+                    if failures >= 3:
+                        raise RuntimeError("the model failed on three requirements in a row; stopping. "
+                                           "Close other programs to free memory, then evaluate the remaining rows.")
+                    continue
                 # what each check found, with quotes and pages: the audit trail behind the cell text
                 details.append({"row": it["row"], "no": it["no"], "finding": res["finding"],
                                 "plan": res["plan"], "checks": res["checks"], "read": res["excerpts"]})

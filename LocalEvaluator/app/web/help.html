@@ -61,7 +61,8 @@
   <li>A document whose printed validity ended before today is expired; a figure below the minimum, or a document in another company's name, is a clarification.</li>
   <li>A minimum in the plan must appear in the requirement or the sheet; a made-up threshold is dropped.</li>
   <li>The written note is checked too: every number, company name and description must come from the quoted evidence, and file names are not allowed. A note that fails is written again once, otherwise a plain note built from the quotes is used.</li>
-  <li>"Nothing found" becomes a clarification when some files could not be read, and a bidder whose files cannot be opened is not evaluated at all.</li>
+  <li>"Nothing found" is always a clarification, never Not Meet: the engine reads only the files it chose for the requirement, so it cannot prove the bid lacks the document. A bidder whose files cannot be opened is not evaluated at all.</li>
+  <li>Files are chosen by your evaluators' notes in the sheet first, then by the words of the requirement in the file names (rare words such as "experience" count most), then by searching the contents. Words printed in most of the bidder's files, such as the tender's name, are ignored when choosing. The Evidence list names every file that was read.</li>
   <li>The plan, every answer, its quote and page, and what the engine accepted or rejected are saved per run under <code>C:\LocalEvaluator\data\runs</code>.</li>
 </ul>
 

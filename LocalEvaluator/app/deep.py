@@ -215,6 +215,27 @@ def _squash(text):
     return re.sub(r"[^a-z0-9]", "", t.lower())
 
 
+def _name_tokens(name):
+    """The words of a file name: "3b1SpecificExperienceSimilarEquipment.pdf" -> 3b1, specific,
+    experience, similar, equipment (camel case and separators split; JV / joint venture -> kso)."""
+    t = re.sub(r"\.pdf", " ", str(name or ""), flags=re.I)
+    t = re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z]{3})", " ", t)
+    return set(_norm_tokens(_JOINT_WORDS.sub("kso", t)))
+
+
+def _word_in_name(word, name_tokens):
+    """A whole word of the name, or the same word with another ending (contract / contracts, experience /
+    experiences) - never a piece of another word ("event" is not in "prevention")."""
+    for t in name_tokens:
+        if t == word or (min(len(t), len(word)) >= 5 and (t.startswith(word) or word.startswith(t))
+                         and abs(len(t) - len(word)) <= 3):
+            return True
+        # names typed without capitals run words together: "equipmentmanufacturer"
+        if len(word) >= 6 and len(t) >= len(word) + 4 and (t.startswith(word) or t.endswith(word)):
+            return True
+    return False
+
+
 def _pointer_hit(pointer, name_sq):
     """True when an evaluator's pointer names this file: as a whole, nearly, or every distinctive word of it."""
     import difflib
@@ -264,37 +285,69 @@ def choose(item, the_plan, docs, chunks, members):
     required from each KSO partner, the best file of every partner is taken."""
     import difflib
 
+    import math
+
     readable = [d for d in docs if d["status"] == "ok"]
     pointers = _pointer_pieces(item)
+    n_files = max(1, len(readable))
+    names_sq = {d["name"]: _squash(d["name"]) for d in readable}
+    names_tok = {d["name"]: _name_tokens(d["name"]) for d in readable}
+    # Words printed in most of the bidder's files (the tender's own name, "Automatic Extractor", the
+    # bidder's name) say nothing about which file answers this requirement: left out of the search.
+    in_files = {}
+    for d in readable:
+        for t in set(tokens(" ".join(d.get("pages") or []))):
+            in_files[t] = in_files.get(t, 0) + 1
+    common = {t for t, k in in_files.items() if k > 0.35 * n_files}
+    keep = lambda text: " ".join(t for t in tokens(text) if t not in common)
+
+    def name_weight(word):
+        """How much a word in a file name tells: a word in few names ("experience") a lot, a word in
+        many names ("manufacturer", "lampiran") little, a word in no name nothing."""
+        k = sum(1 for toks in names_tok.values() if _word_in_name(word, toks))
+        return math.log((n_files + 1) / (k + 0.5)) if 0 < k <= 0.5 * n_files else 0.0
+
     result = {}
     for n, c in enumerate(the_plan["checks"], 1):
         terms = c.get("search_terms") or []
-        strong = _words(" ".join([c.get("what", ""), c.get("evidence", ""), item.get("doc", "")] + terms))
-        query = " ".join([c.get("what", ""), c.get("evidence", ""), item["requirement"], item.get("doc", "")])
+        # the requirement's own words count too ("past contract experience ... similar equipment")
+        # what the evidence is (the check, the sheet's "Doc Required", search terms) counts fully; words
+        # that occur only in the requirement's long text ("annually", "past") count half
+        core = _words(" ".join([c.get("what", ""), c.get("evidence", ""), item.get("doc", "")] + terms))
+        weights = {w: name_weight(w) for w in core}
+        weights.update({w: 0.5 * name_weight(w) for w in _words(item["requirement"]) if w not in core})
+        query = keep(" ".join([c.get("what", ""), c.get("evidence", ""), item["requirement"], item.get("doc", "")]))
         ranked = []
-        for h in engine.search(chunks, query, terms, budget=10 ** 7, per_file=1):
+        for h in engine.search(chunks, query, [keep(t) for t in terms if keep(t)], budget=10 ** 7, per_file=1):
             if h["file"] not in ranked:
                 ranked.append(h["file"])
         score = {}
         for d in readable:
-            name_sq = _squash(d["name"])
+            name_sq = names_sq[d["name"]]
             s = 0.0
             for p in pointers:                          # evaluators' pointer: strongest signal
                 if _pointer_hit(p, name_sq):
                     s += 10
-            if strong:
-                s += 6 * sum(1 for w in strong if w in name_sq) / len(strong)
+            s += 2 * sum(w for word, w in weights.items() if _word_in_name(word, names_tok[d["name"]]))
             if d["name"] in ranked:
                 s += 3 / (1 + ranked.index(d["name"]))
             score[d["name"]] = s
         best = sorted((f for f in score if score[f] > 0), key=lambda f: -score[f])
         # a weak match next to strong ones only costs reading time and invites wrong answers
-        strong_enough = lambda fs: [f for f in fs if score[f] >= 0.3 * score[fs[0]]] if fs else []
-        if c.get("who") == "each_partner" and len(members["partners"]) > 1:
+        strong_enough = lambda fs: [f for f in fs if score[f] >= 0.45 * score[fs[0]]] if fs else []
+        kso = len(members["partners"]) > 1
+        if kso and c.get("who") in ("each_partner", "bidder", "any_partner"):
             owners = {d["name"]: owner_of(d, members) for d in readable}
+            top = score[best[0]] if best else 0
             files = []
             for p in members["partners"]:
-                files += strong_enough([f for f in best if p in owners[f]])[:2]
+                mine = [f for f in best if p in owners[f]]
+                if c.get("who") == "each_partner":
+                    files += strong_enough(mine)[:2]     # every partner's own document is required
+                else:
+                    # a KSO's combined figure (turnover, experience) can rest on any partner's papers:
+                    # each partner's matching files are read, if they match about as well as the best
+                    files += [f for f in mine if score[f] >= 0.45 * top][:2]
             files += [f for f in strong_enough(best)[:2] if f not in files]
         else:
             files = strong_enough(best)[:4]
@@ -949,21 +1002,48 @@ def _step(text, log=None):
         log("    " + text)
 
 
+_LOG = {"fn": print}                                   # set per requirement by evaluate_item
+
+
 def _call(settings, system, user, schema, cancel, think, num_predict):
+    """One model call that survives the two common failures on a laptop:
+    - the model process stops (it ran short of memory): Ollama is restarted and the step repeated,
+      up to twice;
+    - the answer is cut off: reasoning is dropped (answer directly), or the room is doubled."""
+    import time
+
     num_ctx = int(settings.get("carefulCtx", 16384))
-    try:
-        data, _ = ollama_chat(settings["model"], system, user, schema, cancel, num_ctx=num_ctx,
-                              num_predict=num_predict, think=think)
-        return data
-    except Cancelled:
-        raise
-    except RuntimeError:
-        if not think:
+    stops = 0
+    while True:
+        try:
+            data, _ = ollama_chat(settings["model"], system, user, schema, cancel, num_ctx=num_ctx,
+                                  num_predict=num_predict, think=think)
+            return data
+        except Cancelled:
             raise
-        # reasoning ran past the room it had: answer directly rather than fail the row
-        data, _ = ollama_chat(settings["model"], system, user, schema, cancel, num_ctx=num_ctx,
-                              num_predict=1500, think=False)
-        return data
+        except engine.ModelStopped as exc:
+            stops += 1
+            free, total = engine.free_memory_mb()
+            mem = f"; free memory {free} of {total} MB" if free else ""
+            if stops > 2:
+                raise engine.ModelStopped(f"{exc}{mem}. It stopped three times on this step.") from exc
+            _LOG["fn"](f"    the model stopped ({str(exc)[:160]}{mem}); restarting it and repeating this step")
+            engine.ACTIVITY["step"] = "The model stopped; restarting it and repeating this step"
+            for _ in range(15):                        # let Windows release the memory first
+                if cancel():
+                    raise Cancelled()
+                time.sleep(1)
+            if not engine.ensure_ollama(90):
+                raise engine.ModelStopped("the model service could not be restarted") from exc
+        except engine.AnswerCutOff:
+            if think:
+                think, num_predict = False, 1500       # reasoning ran out of room: answer directly
+                _LOG["fn"]("    the model's reasoning ran out of room; asking for a direct answer")
+            elif num_predict < 3000:
+                num_predict *= 2
+                _LOG["fn"]("    the model's answer was cut off; trying again with more room")
+            else:
+                raise
 
 
 def evaluate_item(item, bidder, title, docs, chunks, settings, cache_dir, cancel=lambda: False, log=print,
@@ -972,6 +1052,7 @@ def evaluate_item(item, bidder, title, docs, chunks, settings, cache_dir, cancel
     import time
 
     started = time.time()
+    _LOG["fn"] = log
     today = datetime.date.today()
     state = state if state is not None else {}
     plans_file = os.path.join(cache_dir, "plans.json")
@@ -998,6 +1079,9 @@ def evaluate_item(item, bidder, title, docs, chunks, settings, cache_dir, cancel
     unreadable = [d["name"] for d in docs if d["status"] != "ok"]
     if finding == "no_document" and unreadable:
         finding = "evidence_unreadable"
+    elif finding == "no_document":
+        # only the chosen files were read: the evaluator must look, or ask the bidder; never Not Meet
+        finding = "not_found_in_read"
     text = write(item, the_plan, members, results, finding, settings, cancel, log)
 
     tag_en, tag_id, label = engine.DECISION[finding]

@@ -23,6 +23,36 @@ class Cancelled(Exception):
     pass
 
 
+class ModelStopped(RuntimeError):
+    """The model process ended in the middle of an answer (usually: the computer ran short of memory)."""
+
+
+class AnswerCutOff(RuntimeError):
+    """The model used up the room it was given before it finished its answer."""
+
+
+# Ollama's own messages, kept so a crash on any laptop can be explained afterwards.
+OLLAMA_LOG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "ollama.log")
+
+
+def free_memory_mb():
+    """Physical memory free right now, in MB (None if it cannot be read)."""
+    import ctypes
+
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+    try:
+        m = MEMORYSTATUSEX(dwLength=ctypes.sizeof(MEMORYSTATUSEX))
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        return round(m.ullAvailPhys / 2 ** 20), round(m.ullTotalPhys / 2 ** 20)
+    except Exception:
+        return None, None
+
+
 # ----------------------------------------------------------------- local model
 def ollama_models():
     conn = http.client.HTTPConnection(OLLAMA_HOST, OLLAMA_PORT, timeout=5)
@@ -53,8 +83,16 @@ def ensure_ollama(wait=25):
                OLLAMA_MAX_LOADED_MODELS="1", OLLAMA_NUM_PARALLEL="1",
                OLLAMA_FLASH_ATTENTION="1", OLLAMA_KV_CACHE_TYPE="q8_0")
     try:
-        subprocess.Popen([exe, "serve"], env=env, creationflags=0x08000000,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.makedirs(os.path.dirname(OLLAMA_LOG), exist_ok=True)
+        if os.path.exists(OLLAMA_LOG) and os.path.getsize(OLLAMA_LOG) > 5 * 2 ** 20:
+            os.replace(OLLAMA_LOG, OLLAMA_LOG + ".old")
+        out = open(OLLAMA_LOG, "ab")
+        out.write(f"\n===== Ollama started {datetime.datetime.now():%Y-%m-%d %H:%M:%S} =====\n".encode())
+        out.flush()
+    except OSError:
+        out = subprocess.DEVNULL
+    try:
+        subprocess.Popen([exe, "serve"], env=env, creationflags=0x08000000, stdout=out, stderr=out)
     except OSError:
         return False
     end = time.time() + wait
@@ -90,18 +128,31 @@ def ollama_chat(model, system, user, schema, cancel=lambda: False, num_ctx=8192,
     ACTIVITY.update(phase="reading", call_started=now, last_output=None, tokens=0, reasoning_tokens=0,
                     budget=num_predict)
     try:
-        conn.request("POST", "/api/chat", body, {"Content-Type": "application/json"})
-        resp = conn.getresponse()
+        try:
+            conn.request("POST", "/api/chat", body, {"Content-Type": "application/json"})
+            resp = conn.getresponse()
+        except (ConnectionError, http.client.HTTPException, OSError) as exc:
+            raise ModelStopped(f"the model service did not answer ({exc})") from exc
         if resp.status != 200:
-            raise RuntimeError(f"Ollama error {resp.status}: {resp.read()[:300].decode('utf-8', 'replace')}")
-        for line in resp:
+            detail = resp.read()[:300].decode("utf-8", "replace")
+            if resp.status >= 500:
+                raise ModelStopped(f"the model stopped while working (Ollama error {resp.status}: {detail})")
+            raise RuntimeError(f"Ollama error {resp.status}: {detail}")
+        lines = iter(resp)
+        while True:
+            try:
+                line = next(lines)
+            except StopIteration:
+                break
+            except (ConnectionError, http.client.HTTPException, OSError) as exc:
+                raise ModelStopped(f"the model stopped while working ({exc})") from exc
             if cancel():
                 raise Cancelled()
             if not line.strip():
                 continue
             obj = json.loads(line)
             if obj.get("error"):
-                raise RuntimeError("Ollama: " + obj["error"])
+                raise ModelStopped("the model stopped while working (Ollama: " + obj["error"] + ")")
             msg = obj.get("message", {})
             text += msg.get("content") or ""
             side += msg.get("thinking") or ""
@@ -131,8 +182,10 @@ def ollama_chat(model, system, user, schema, cancel=lambda: False, num_ctx=8192,
                     return json.loads(m.group(0)), stats
                 except json.JSONDecodeError:
                     pass
+    if not stats:
+        raise ModelStopped("the model's answer ended without finishing (the model service may have stopped)")
     if stats.get("done_reason") == "length":
-        raise RuntimeError("The model's answer was cut off before it finished.")
+        raise AnswerCutOff("The model's answer was cut off before it finished.")
     raise RuntimeError("The model did not return a usable answer.")
 
 
@@ -286,6 +339,9 @@ DECISION = {
     "ambiguous": ("Ambiguous", "Tidak jelas", "Clarification Required"),
     "conflict": ("Conflict", "Bertentangan", "Clarification Required"),
     "evidence_unreadable": ("Evidence unavailable", "Bukti tidak tersedia", "Clarification Required"),
+    # careful mode reads only the files it chose, so "not found there" is not proof the bid lacks it
+    "not_found_in_read": ("Not found in the documents read", "Tidak ditemukan pada dokumen yang dibaca",
+                          "Clarification Required"),
 }
 LABELS = ("Meet", "Not Meet", "Clarification Required")
 ID_MARK = "\n\nID: "

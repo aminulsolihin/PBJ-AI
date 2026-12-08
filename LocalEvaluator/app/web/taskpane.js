@@ -266,7 +266,7 @@ function renderJob(j) {
   const many = new Set(j.results.map((r) => r.bidder)).size > 1;
   $("run-results").replaceChildren(...j.results.slice().reverse().map((r) => el("li", {},
     el("span", { className: "no", textContent: r.no }),
-    el("span", {}, el("span", { className: "chip " + r.label.split(" ")[0], textContent: r.shown || r.label }),
+    el("span", {}, el("span", { className: "chip " + (r.finding === "error" ? "none" : r.label.split(" ")[0]), textContent: r.shown || r.label }),
       many ? el("span", { className: "q", textContent: r.bidder }) : "",
       r.question ? el("span", { className: "q", textContent: r.question }) : ""))));
   $("run-log").textContent = j.log.join("\n");

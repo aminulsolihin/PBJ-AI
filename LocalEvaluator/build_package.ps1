@@ -13,7 +13,7 @@ try {
     foreach ($file in 'Install.cmd', 'install.ps1', 'uninstall.ps1', 'Attach to workbook.cmd', 'READ ME FIRST.txt') {
         Copy-Item (Join-Path $Base $file) $root
     }
-    foreach ($must in 'app\server.py', 'app\engine.py', 'app\excel_io.py', 'app\docs.py', 'app\criteria.py', 'app\launcher.py',
+    foreach ($must in 'app\server.py', 'app\engine.py', 'app\deep.py', 'app\excel_io.py', 'app\docs.py', 'app\criteria.py', 'app\launcher.py',
         'app\make_cert.py', 'app\ocr.ps1', 'app\manifest.xml', 'app\web\taskpane.html', 'app\web\taskpane.js', 'app\web\taskpane.css',
         'app\web\commands.html', 'app\web\help.html', 'app\web\assets\icon-32.png', 'app\web\office\office.js') {
         if (-not (Test-Path (Join-Path $root $must))) { throw "Missing from the package: $must" }
